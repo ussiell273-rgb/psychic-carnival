@@ -1,0 +1,288 @@
+-- MM2 Auto Coin Farm + Live Stats v2 (Delta Executor)
+-- Execute once. Rejoin the game to stop.
+
+local SPEED = 25           -- studs per second; lower it if the game kicks you
+local ESTIMATE_AFTER = 180 -- seconds of data needed before showing coins per day
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualUser = game:GetService("VirtualUser")
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+-- Prevent two copies from running at the same time
+local env = (getgenv and getgenv()) or _G
+if env.MM2CoinFarm then
+    warn("[CoinFarm] Already running. Rejoin the game before executing again.")
+    return
+end
+env.MM2CoinFarm = true
+
+local player = Players.LocalPlayer
+local currentContainer, visited = nil, {}
+local bagFull, travelling = false, false
+local disabledParts = {}
+
+-- Stats shown in the panel
+local startTime = os.time()
+local gameCoins = nil -- counted from the game's own pickup event
+local scriptCoins = 0 -- backup count, used only if that event never arrives
+local lastAmount = {}
+
+---------------------------------------------------------------- GUI
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "CoinFarmStats"
+gui.ResetOnSpawn = false
+gui.Parent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(260, 112)
+frame.Position = UDim2.new(0, 12, 0.3, 0)
+frame.BackgroundColor3 = Color3.fromRGB(25, 27, 35)
+frame.BackgroundTransparency = 0.15
+frame.BorderSizePixel = 0
+frame.Parent = gui
+Instance.new("UICorner", frame)
+pcall(Instance.new, "UIDragDetector", frame) -- lets you drag the panel
+
+local function newLabel(row, color)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -24, 0, 22)
+    label.Position = UDim2.fromOffset(12, 10 + row * 23)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamMedium
+    label.TextSize = 14
+    label.TextColor3 = color or Color3.new(1, 1, 1)
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Text = ""
+    label.Parent = frame
+    return label
+end
+
+newLabel(0, Color3.fromRGB(255, 205, 60)).Text = "MM2 Coin Farm"
+local coinsLabel = newLabel(1)
+local perDayLabel = newLabel(2)
+local timeLabel = newLabel(3)
+
+local function updateGui()
+    local elapsed = os.time() - startTime
+    local coins = gameCoins or scriptCoins
+
+    coinsLabel.Text = "Collected coins: " .. coins
+
+    if elapsed < ESTIMATE_AFTER then
+        perDayLabel.Text = "Coins per day: calculating (" .. (ESTIMATE_AFTER - elapsed) .. "s)"
+    else
+        perDayLabel.Text = "Coins per day: ~" .. math.floor(coins / elapsed * 86400)
+    end
+
+    timeLabel.Text = string.format("Playtime: %02d:%02d:%02d",
+        math.floor(elapsed / 3600), math.floor(elapsed / 60) % 60, elapsed % 60)
+end
+
+task.spawn(function()
+    while true do
+        updateGui()
+        task.wait(0.5)
+    end
+end)
+
+---------------------------------------------------------------- Farming
+
+-- Anti-idle, so Roblox doesn't disconnect you while farming
+player.Idled:Connect(function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- The game reports your bag count on every pickup
+local coinRemote = ReplicatedStorage:FindFirstChild("CoinCollected", true)
+if coinRemote and coinRemote:IsA("RemoteEvent") then
+    coinRemote.OnClientEvent:Connect(function(coinType, amount, max)
+        amount, max = tonumber(amount), tonumber(max)
+        if not amount then
+            return
+        end
+
+        local kind = tostring(coinType)
+        local previous = lastAmount[kind] or math.max(amount - 1, 0)
+        if amount == 1 or amount < previous then
+            previous = 0 -- the bag was emptied for a new round
+        end
+        lastAmount[kind] = amount
+        gameCoins = (gameCoins or 0) + (amount - previous)
+
+        if max and amount >= max then
+            bagFull = true
+        end
+    end)
+end
+
+-- While travelling: no collisions and no built-up falling speed
+RunService.Stepped:Connect(function()
+    local character = player.Character
+    if not (travelling and character) then
+        return
+    end
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") and part.CanCollide then
+            part.CanCollide = false
+            disabledParts[part] = true
+        end
+    end
+    local root = character:FindFirstChild("HumanoidRootPart")
+    if root then
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end
+end)
+
+-- Noclip alone isn't enough: the Humanoid also holds you up on floors,
+-- so it is switched off (PlatformStand) while travelling
+local function startTravel(humanoid)
+    travelling = true
+    humanoid.PlatformStand = true
+end
+
+local function stopTravel()
+    if not travelling then
+        return
+    end
+    travelling = false
+
+    for part in pairs(disabledParts) do
+        part.CanCollide = true
+    end
+    table.clear(disabledParts)
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.PlatformStand = false
+    end
+end
+
+local function isCollectable(coin)
+    return coin:IsDescendantOf(workspace) and coin:FindFirstChild("TouchInterest") ~= nil
+end
+
+-- Keeps you in the lobby when you're dead or not part of the round
+local function isInMap(map, position)
+    if not map:IsA("Model") then
+        return true
+    end
+    local cframe, size = map:GetBoundingBox()
+    local offset = cframe:PointToObjectSpace(position)
+    return math.abs(offset.X) <= size.X / 2 + 10
+        and math.abs(offset.Y) <= size.Y / 2 + 10
+        and math.abs(offset.Z) <= size.Z / 2 + 10
+end
+
+local function getNearestCoin(container, position)
+    local nearest, shortest = nil, math.huge
+    for _, coin in ipairs(container:GetChildren()) do
+        if coin:IsA("BasePart") and not visited[coin] and isCollectable(coin) then
+            local distance = (coin.Position - position).Magnitude
+            if distance < shortest then
+                nearest, shortest = coin, distance
+            end
+        end
+    end
+    return nearest
+end
+
+-- Glides to a coin through floors and walls; returns true on arrival
+local function moveTo(coin, container, humanoid, root)
+    local target = coin.Position
+    local lastPosition = root.Position
+    -- safety net: never spend much longer on one coin than the trip should take
+    local timeLeft = (target - lastPosition).Magnitude / SPEED + 1.5
+    startTravel(humanoid)
+
+    while timeLeft > 0 and humanoid.Health > 0
+        and root:IsDescendantOf(workspace) and container:IsDescendantOf(workspace) do
+
+        local deltaTime = math.min(RunService.Heartbeat:Wait(), 0.1)
+        timeLeft = timeLeft - deltaTime
+
+        if (root.Position - lastPosition).Magnitude > 20 then
+            break -- the game teleported you (e.g. round over)
+        end
+
+        local offset = target - root.Position
+        local distance = offset.Magnitude
+        if distance > 6 and not isCollectable(coin) then
+            break -- taken or despawned before you got there
+        end
+
+        local step = SPEED * deltaTime
+        if distance <= step then
+            root.CFrame = root.CFrame + offset
+            return true
+        end
+
+        root.CFrame = root.CFrame + offset.Unit * step
+        lastPosition = root.Position
+    end
+    return false
+end
+
+-- Goes after one coin; returns true if there was one to go after
+local function farmStep()
+    local container = workspace:FindFirstChild("CoinContainer", true)
+
+    if container ~= currentContainer then -- a round started or ended
+        currentContainer, visited, bagFull = container, {}, false
+    end
+    if not container or bagFull then
+        return false
+    end
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not (humanoid and root and humanoid.Health > 0 and isInMap(container.Parent, root.Position)) then
+        return false
+    end
+
+    local coin = getNearestCoin(container, root.Position)
+    if not coin then
+        visited = {} -- retry any coins that were missed
+        return false
+    end
+    visited[coin] = true
+
+    if moveTo(coin, container, humanoid, root) then
+        if firetouchinterest and isCollectable(coin) then
+            firetouchinterest(root, coin, 0)
+            firetouchinterest(root, coin, 1)
+        end
+        task.wait(0.1) -- give the pickup time to register
+
+        -- backup count: the round is still on and the coin is now gone
+        if container:IsDescendantOf(workspace) and not isCollectable(coin) then
+            scriptCoins = scriptCoins + 1
+        end
+    end
+    return true
+end
+
+while true do
+    local ok, result = pcall(farmStep)
+    if not ok then
+        warn("[CoinFarm] " .. tostring(result))
+    end
+
+    if ok and result then
+        task.wait() -- straight on to the next coin, still travelling
+    else
+        stopTravel() -- nothing to collect: normal physics again
+        task.wait(0.5)
+    end
+end
